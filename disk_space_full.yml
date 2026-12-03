@@ -1,32 +1,24 @@
 ---
-- name: Disk Space Full Alert Auto Remediation
-  hosts: all
-  become: yes
-  gather_facts: no
+- name: NetApp Disk Space Full Alert Auto Remediation
+  hosts: localhost
+  gather_facts: false
 
-  vars:
-    disk_threshold: 75
-    cleanup_age_days: 1
+  vars_files:
+    - vars.yml
 
-    # ServiceNow Variables (AWX Survey Variables)
-    snow_url: "{{ snow_url }}"
-    snow_username: "{{ snow_username }}"
-    snow_password: "{{ snow_password }}"
-    incident_short_description: "Disk Space Full Alert"
-
-    # Assignment Group Sys ID for Manual Team
-    manual_assignment_group: "{{ manual_assignment_group }}"
+  collections:
+    - netapp.ontap
 
   tasks:
 
-    ##########################################################################
-    # FETCH MOST RECENT OPEN INCIDENT
-    ##########################################################################
+    ####################################################################
+    # FETCH LATEST OPEN INCIDENT
+    ####################################################################
 
-    - name: Fetch latest open Disk Space Full Alert incident
+    - name: Main Automation Block
       block:
 
-        - name: Query ServiceNow
+        - name: Fetch latest open Disk Space Full Alert incident
           uri:
             url: >-
               {{ snow_url }}/api/now/table/incident
@@ -34,314 +26,280 @@
               ^stateNOT IN6,7
               &sysparm_limit=1
               &sysparm_order_byDESC=sys_created_on
-              &sysparm_fields=sys_id,number,short_description
+              &sysparm_fields=sys_id,number,state
             method: GET
             user: "{{ snow_username }}"
             password: "{{ snow_password }}"
             force_basic_auth: yes
-            validate_certs: no
+            validate_certs: false
             headers:
               Accept: application/json
-          register: snow_incident
+          register: incident_response
 
         - name: Validate incident exists
           fail:
-            msg: "No open Disk Space Full Alert incident found"
-          when: snow_incident.json.result | length == 0
+            msg: "No open incident found"
+          when:
+            - incident_response.json.result | length == 0
 
-        - name: Set incident variables
+        - name: Store Incident Details
           set_fact:
-            incident_sys_id: "{{ snow_incident.json.result[0].sys_id }}"
-            incident_number: "{{ snow_incident.json.result[0].number }}"
+            incident_sys_id: "{{ incident_response.json.result[0].sys_id }}"
+            incident_number: "{{ incident_response.json.result[0].number }}"
 
-      rescue:
+        ####################################################################
+        # GET NETAPP VOLUME DETAILS
+        ####################################################################
 
-        - name: Stop execution
-          fail:
-            msg: "Unable to fetch incident from ServiceNow"
+        - name: Gather Volume Info
+          netapp.ontap.na_ontap_rest_info:
+            hostname: "{{ netapp_hostname }}"
+            username: "{{ netapp_username }}"
+            password: "{{ netapp_password }}"
+            validate_certs: "{{ validate_certs }}"
+            gather_subset:
+              - storage/volumes
+          register: volume_info
 
-    ##########################################################################
-    # MAIN AUTOMATION BLOCK
-    ##########################################################################
+        - name: Extract Target Volume
+          set_fact:
+            target_volume: >-
+              {{
+                volume_info.ontap_info["storage/volumes"].records
+                | selectattr('name','equalto',volume_name)
+                | list
+                | first
+              }}
 
-    - name: Disk Cleanup Automation
-      block:
+        - name: Calculate utilization
+          set_fact:
+            before_usage: >-
+              {{
+               (
+                (
+                 target_volume.space.used /
+                 target_volume.space.size
+                ) * 100
+               ) | round(0)
+              }}
 
-        ######################################################################
-        # CHECK DISK USAGE
-        ######################################################################
-
-        - name: Get current disk usage
-          shell: |
-            df -P / | awk 'NR==2 {gsub("%","",$5);print $5}'
-          register: disk_before
-          changed_when: false
-
-        - name: Current disk usage
+        - name: Display utilization
           debug:
-            msg: "Current Disk Usage: {{ disk_before.stdout }}%"
+            msg: "Current utilization {{ before_usage }}%"
 
-        ######################################################################
-        # INCIDENT RESOLVE IF ALREADY BELOW THRESHOLD
-        ######################################################################
+        ####################################################################
+        # RESOLVE IF ALREADY BELOW THRESHOLD
+        ####################################################################
 
-        - name: Resolve incident if disk already healthy
+        - name: Resolve Incident
           uri:
             url: "{{ snow_url }}/api/now/table/incident/{{ incident_sys_id }}"
             method: PATCH
             user: "{{ snow_username }}"
             password: "{{ snow_password }}"
             force_basic_auth: yes
-            validate_certs: no
-            body_format: json
+            validate_certs: false
             headers:
               Accept: application/json
               Content-Type: application/json
+            body_format: json
             body:
               state: "6"
               close_code: "Solved (Permanently)"
               close_notes: |
                 Automation Execution Summary
 
-                Incident Type : Disk Space Full Alert
+                Incident Number : {{ incident_number }}
 
-                Current Disk Usage : {{ disk_before.stdout }}%
+                Current Utilization : {{ before_usage }}%
 
                 Threshold : {{ disk_threshold }}%
 
-                Disk usage is already below threshold.
+                No cleanup required.
 
-                No cleanup activity was required.
+                Incident resolved automatically.
+          when:
+            - before_usage | int < disk_threshold
 
-                Result : Resolved Automatically
-            status_code: 200
-          when: disk_before.stdout | int < disk_threshold
+        - meta: end_play
+          when:
+            - before_usage | int < disk_threshold
 
-        - name: Stop play when already healthy
-          meta: end_play
-          when: disk_before.stdout | int < disk_threshold
+        ####################################################################
+        # FETCH SNAPSHOTS
+        ####################################################################
 
-        ######################################################################
-        # SCAN FILES
-        ######################################################################
+        - name: Gather Snapshot Information
+          netapp.ontap.na_ontap_rest_info:
+            hostname: "{{ netapp_hostname }}"
+            username: "{{ netapp_username }}"
+            password: "{{ netapp_password }}"
+            validate_certs: "{{ validate_certs }}"
+            gather_subset:
+              - storage/volumes/snapshots
+          register: snapshot_info
 
-        - name: Find temporary files in /tmp
-          find:
-            paths:
-              - /tmp
-            age: "{{ cleanup_age_days }}d"
-            recurse: yes
-            file_type: file
-          register: tmp_files
+        ####################################################################
+        # DELETE OLD SNAPSHOTS
+        ####################################################################
 
-        - name: Find files in /var/tmp
-          find:
-            paths:
-              - /var/tmp
-            age: "{{ cleanup_age_days }}d"
-            recurse: yes
-            file_type: file
-          register: vartmp_files
-          failed_when: false
-
-        - name: Find old log files
-          find:
-            paths:
-              - /var/log
-            recurse: yes
-            age: "{{ cleanup_age_days }}d"
-            file_type: file
-            patterns:
-              - "*.log"
-              - "*.gz"
-              - "*.old"
-          register: log_files
-          failed_when: false
-
-        ######################################################################
-        # DELETE FILES
-        ######################################################################
-
-        - name: Delete /tmp files
-          file:
-            path: "{{ item.path }}"
+        - name: Delete Old Snapshots
+          netapp.ontap.na_ontap_snapshot:
             state: absent
-          loop: "{{ tmp_files.files }}"
+            snapshot: "{{ item.name }}"
+            volume: "{{ volume_name }}"
+            vserver: "{{ svm_name }}"
+            hostname: "{{ netapp_hostname }}"
+            username: "{{ netapp_username }}"
+            password: "{{ netapp_password }}"
+            validate_certs: "{{ validate_certs }}"
+          loop: >-
+            {{
+             snapshot_info.ontap_info["storage/volumes/snapshots"].records
+             | default([])
+            }}
           ignore_errors: yes
+          register: snapshot_cleanup
 
-        - name: Delete /var/tmp files
-          file:
-            path: "{{ item.path }}"
-            state: absent
-          loop: "{{ vartmp_files.files }}"
-          ignore_errors: yes
+        ####################################################################
+        # RECHECK SPACE
+        ####################################################################
 
-        - name: Delete old logs
-          file:
-            path: "{{ item.path }}"
-            state: absent
-          loop: "{{ log_files.files }}"
-          ignore_errors: yes
+        - name: Refresh Volume Info
+          netapp.ontap.na_ontap_rest_info:
+            hostname: "{{ netapp_hostname }}"
+            username: "{{ netapp_username }}"
+            password: "{{ netapp_password }}"
+            validate_certs: "{{ validate_certs }}"
+            gather_subset:
+              - storage/volumes
+          register: updated_volume_info
 
-        ######################################################################
-        # RECHECK DISK
-        ######################################################################
+        - name: Extract Updated Volume
+          set_fact:
+            updated_volume: >-
+              {{
+                updated_volume_info.ontap_info["storage/volumes"].records
+                | selectattr('name','equalto',volume_name)
+                | list
+                | first
+              }}
 
-        - name: Get disk utilization after cleanup
-          shell: |
-            df -P / | awk 'NR==2 {gsub("%","",$5);print $5}'
-          register: disk_after
-          changed_when: false
+        - name: Calculate final utilization
+          set_fact:
+            after_usage: >-
+              {{
+               (
+                (
+                 updated_volume.space.used /
+                 updated_volume.space.size
+                ) * 100
+               ) | round(0)
+              }}
 
-        - name: Show usage after cleanup
-          debug:
-            msg: "Disk Usage After Cleanup : {{ disk_after.stdout }}%"
-
-        ######################################################################
+        ####################################################################
         # RESOLVE INCIDENT
-        ######################################################################
+        ####################################################################
 
-        - name: Resolve incident after successful cleanup
+        - name: Resolve Success Incident
           uri:
             url: "{{ snow_url }}/api/now/table/incident/{{ incident_sys_id }}"
             method: PATCH
             user: "{{ snow_username }}"
             password: "{{ snow_password }}"
             force_basic_auth: yes
-            validate_certs: no
-            body_format: json
+            validate_certs: false
             headers:
               Accept: application/json
               Content-Type: application/json
+            body_format: json
             body:
               state: "6"
               close_code: "Solved (Permanently)"
               close_notes: |
-                Automation Execution Summary
+                NetApp Auto Remediation Completed
 
                 Incident Number : {{ incident_number }}
 
-                Initial Disk Usage : {{ disk_before.stdout }}%
+                Initial Usage : {{ before_usage }}%
+                Final Usage : {{ after_usage }}%
 
-                Cleanup Performed:
-
-                - Deleted files from /tmp older than {{ cleanup_age_days }} day(s)
-                - Deleted files from /var/tmp older than {{ cleanup_age_days }} day(s)
-                - Deleted old log files
-
-                Files Deleted:
-
-                /tmp      : {{ tmp_files.matched }}
-                /var/tmp  : {{ vartmp_files.matched | default(0) }}
-                /var/log  : {{ log_files.matched | default(0) }}
-
-                Final Disk Usage : {{ disk_after.stdout }}%
-
-                Result : Disk utilization reduced below threshold.
+                Snapshot Cleanup Performed
 
                 Incident resolved automatically.
-            status_code: 200
-          when: disk_after.stdout | int < disk_threshold
+          when:
+            - after_usage | int < disk_threshold
 
-        ######################################################################
-        # ASSIGN TO MANUAL TEAM
-        ######################################################################
+        ####################################################################
+        # ASSIGN STORAGE TEAM
+        ####################################################################
 
-        - name: Assign incident to manual team
+        - name: Assign to Storage Team
           uri:
             url: "{{ snow_url }}/api/now/table/incident/{{ incident_sys_id }}"
             method: PATCH
             user: "{{ snow_username }}"
             password: "{{ snow_password }}"
             force_basic_auth: yes
-            validate_certs: no
-            body_format: json
+            validate_certs: false
             headers:
               Accept: application/json
               Content-Type: application/json
+            body_format: json
             body:
               assignment_group: "{{ manual_assignment_group }}"
               work_notes: |
                 Automation Execution Summary
 
-                Incident Number : {{ incident_number }}
+                Initial Usage : {{ before_usage }}%
 
-                Initial Disk Usage : {{ disk_before.stdout }}%
+                Snapshot cleanup executed.
 
-                Cleanup Performed:
+                Final Usage : {{ after_usage }}%
 
-                - Deleted files from /tmp older than {{ cleanup_age_days }} day(s)
-                - Deleted files from /var/tmp older than {{ cleanup_age_days }} day(s)
-                - Deleted old log files
+                Utilization remains above threshold.
 
-                Files Deleted:
+                Manual storage team investigation required.
+          when:
+            - after_usage | int >= disk_threshold
 
-                /tmp      : {{ tmp_files.matched }}
-                /var/tmp  : {{ vartmp_files.matched | default(0) }}
-                /var/log  : {{ log_files.matched | default(0) }}
-
-                Final Disk Usage : {{ disk_after.stdout }}%
-
-                Result :
-
-                Disk utilization remains above {{ disk_threshold }}%.
-
-                Manual intervention required.
-
-                Suggested Validation:
-
-                - Large application files
-                - Backup files
-                - DB files
-                - Core dumps
-                - Application logs
-            status_code: 200
-          when: disk_after.stdout | int >= disk_threshold
-
-      ########################################################################
+      ####################################################################
       # RESCUE BLOCK
-      ########################################################################
+      ####################################################################
 
       rescue:
 
-        - name: Assign incident to manual team after automation failure
+        - name: Update Incident with Failure
           uri:
             url: "{{ snow_url }}/api/now/table/incident/{{ incident_sys_id }}"
             method: PATCH
             user: "{{ snow_username }}"
             password: "{{ snow_password }}"
             force_basic_auth: yes
-            validate_certs: no
-            body_format: json
+            validate_certs: false
             headers:
               Accept: application/json
               Content-Type: application/json
+            body_format: json
             body:
               assignment_group: "{{ manual_assignment_group }}"
               work_notes: |
-                Automation Failure
-
-                AWX execution failed unexpectedly.
-
-                Host: {{ inventory_hostname }}
+                Automation execution failed.
 
                 Manual investigation required.
-            status_code: 200
-          ignore_errors: yes
+          ignore_errors: true
 
-        - name: Fail playbook
-          fail:
-            msg: "Automation failed. Incident routed to manual queue."
+        - fail:
+            msg: "NetApp remediation failed."
 
-      ########################################################################
-      # ALWAYS
-      ########################################################################
+      ####################################################################
+      # ALWAYS BLOCK
+      ####################################################################
 
       always:
 
-        - name: Final execution summary
-          debug:
+        - debug:
             msg:
-              - "Incident Number : {{ incident_number | default('N/A') }}"
-              - "Disk Before     : {{ disk_before.stdout | default('N/A') }}%"
-              - "Disk After      : {{ disk_after.stdout | default('N/A') }}%"
+              - "Incident Number: {{ incident_number | default('N/A') }}"
+              - "Before Usage: {{ before_usage | default('N/A') }}%"
+              - "After Usage: {{ after_usage | default('N/A') }}%"
