@@ -1,9 +1,347 @@
 ---
-- name: AWX Test Playbook
-  hosts: localhost
-  gather_facts: false
+- name: Disk Space Full Alert Auto Remediation
+  hosts: all
+  become: yes
+  gather_facts: no
+
+  vars:
+    disk_threshold: 75
+    cleanup_age_days: 1
+
+    # ServiceNow Variables (AWX Survey Variables)
+    snow_url: "{{ snow_url }}"
+    snow_username: "{{ snow_username }}"
+    snow_password: "{{ snow_password }}"
+    incident_short_description: "Disk Space Full Alert"
+
+    # Assignment Group Sys ID for Manual Team
+    manual_assignment_group: "{{ manual_assignment_group }}"
 
   tasks:
-    - name: Print test message
-      debug:
-        msg: "Hello from AWX and GitHub!"
+
+    ##########################################################################
+    # FETCH MOST RECENT OPEN INCIDENT
+    ##########################################################################
+
+    - name: Fetch latest open Disk Space Full Alert incident
+      block:
+
+        - name: Query ServiceNow
+          uri:
+            url: >-
+              {{ snow_url }}/api/now/table/incident
+              ?sysparm_query=short_description={{ incident_short_description }}
+              ^stateNOT IN6,7
+              &sysparm_limit=1
+              &sysparm_order_byDESC=sys_created_on
+              &sysparm_fields=sys_id,number,short_description
+            method: GET
+            user: "{{ snow_username }}"
+            password: "{{ snow_password }}"
+            force_basic_auth: yes
+            validate_certs: no
+            headers:
+              Accept: application/json
+          register: snow_incident
+
+        - name: Validate incident exists
+          fail:
+            msg: "No open Disk Space Full Alert incident found"
+          when: snow_incident.json.result | length == 0
+
+        - name: Set incident variables
+          set_fact:
+            incident_sys_id: "{{ snow_incident.json.result[0].sys_id }}"
+            incident_number: "{{ snow_incident.json.result[0].number }}"
+
+      rescue:
+
+        - name: Stop execution
+          fail:
+            msg: "Unable to fetch incident from ServiceNow"
+
+    ##########################################################################
+    # MAIN AUTOMATION BLOCK
+    ##########################################################################
+
+    - name: Disk Cleanup Automation
+      block:
+
+        ######################################################################
+        # CHECK DISK USAGE
+        ######################################################################
+
+        - name: Get current disk usage
+          shell: |
+            df -P / | awk 'NR==2 {gsub("%","",$5);print $5}'
+          register: disk_before
+          changed_when: false
+
+        - name: Current disk usage
+          debug:
+            msg: "Current Disk Usage: {{ disk_before.stdout }}%"
+
+        ######################################################################
+        # INCIDENT RESOLVE IF ALREADY BELOW THRESHOLD
+        ######################################################################
+
+        - name: Resolve incident if disk already healthy
+          uri:
+            url: "{{ snow_url }}/api/now/table/incident/{{ incident_sys_id }}"
+            method: PATCH
+            user: "{{ snow_username }}"
+            password: "{{ snow_password }}"
+            force_basic_auth: yes
+            validate_certs: no
+            body_format: json
+            headers:
+              Accept: application/json
+              Content-Type: application/json
+            body:
+              state: "6"
+              close_code: "Solved (Permanently)"
+              close_notes: |
+                Automation Execution Summary
+
+                Incident Type : Disk Space Full Alert
+
+                Current Disk Usage : {{ disk_before.stdout }}%
+
+                Threshold : {{ disk_threshold }}%
+
+                Disk usage is already below threshold.
+
+                No cleanup activity was required.
+
+                Result : Resolved Automatically
+            status_code: 200
+          when: disk_before.stdout | int < disk_threshold
+
+        - name: Stop play when already healthy
+          meta: end_play
+          when: disk_before.stdout | int < disk_threshold
+
+        ######################################################################
+        # SCAN FILES
+        ######################################################################
+
+        - name: Find temporary files in /tmp
+          find:
+            paths:
+              - /tmp
+            age: "{{ cleanup_age_days }}d"
+            recurse: yes
+            file_type: file
+          register: tmp_files
+
+        - name: Find files in /var/tmp
+          find:
+            paths:
+              - /var/tmp
+            age: "{{ cleanup_age_days }}d"
+            recurse: yes
+            file_type: file
+          register: vartmp_files
+          failed_when: false
+
+        - name: Find old log files
+          find:
+            paths:
+              - /var/log
+            recurse: yes
+            age: "{{ cleanup_age_days }}d"
+            file_type: file
+            patterns:
+              - "*.log"
+              - "*.gz"
+              - "*.old"
+          register: log_files
+          failed_when: false
+
+        ######################################################################
+        # DELETE FILES
+        ######################################################################
+
+        - name: Delete /tmp files
+          file:
+            path: "{{ item.path }}"
+            state: absent
+          loop: "{{ tmp_files.files }}"
+          ignore_errors: yes
+
+        - name: Delete /var/tmp files
+          file:
+            path: "{{ item.path }}"
+            state: absent
+          loop: "{{ vartmp_files.files }}"
+          ignore_errors: yes
+
+        - name: Delete old logs
+          file:
+            path: "{{ item.path }}"
+            state: absent
+          loop: "{{ log_files.files }}"
+          ignore_errors: yes
+
+        ######################################################################
+        # RECHECK DISK
+        ######################################################################
+
+        - name: Get disk utilization after cleanup
+          shell: |
+            df -P / | awk 'NR==2 {gsub("%","",$5);print $5}'
+          register: disk_after
+          changed_when: false
+
+        - name: Show usage after cleanup
+          debug:
+            msg: "Disk Usage After Cleanup : {{ disk_after.stdout }}%"
+
+        ######################################################################
+        # RESOLVE INCIDENT
+        ######################################################################
+
+        - name: Resolve incident after successful cleanup
+          uri:
+            url: "{{ snow_url }}/api/now/table/incident/{{ incident_sys_id }}"
+            method: PATCH
+            user: "{{ snow_username }}"
+            password: "{{ snow_password }}"
+            force_basic_auth: yes
+            validate_certs: no
+            body_format: json
+            headers:
+              Accept: application/json
+              Content-Type: application/json
+            body:
+              state: "6"
+              close_code: "Solved (Permanently)"
+              close_notes: |
+                Automation Execution Summary
+
+                Incident Number : {{ incident_number }}
+
+                Initial Disk Usage : {{ disk_before.stdout }}%
+
+                Cleanup Performed:
+
+                - Deleted files from /tmp older than {{ cleanup_age_days }} day(s)
+                - Deleted files from /var/tmp older than {{ cleanup_age_days }} day(s)
+                - Deleted old log files
+
+                Files Deleted:
+
+                /tmp      : {{ tmp_files.matched }}
+                /var/tmp  : {{ vartmp_files.matched | default(0) }}
+                /var/log  : {{ log_files.matched | default(0) }}
+
+                Final Disk Usage : {{ disk_after.stdout }}%
+
+                Result : Disk utilization reduced below threshold.
+
+                Incident resolved automatically.
+            status_code: 200
+          when: disk_after.stdout | int < disk_threshold
+
+        ######################################################################
+        # ASSIGN TO MANUAL TEAM
+        ######################################################################
+
+        - name: Assign incident to manual team
+          uri:
+            url: "{{ snow_url }}/api/now/table/incident/{{ incident_sys_id }}"
+            method: PATCH
+            user: "{{ snow_username }}"
+            password: "{{ snow_password }}"
+            force_basic_auth: yes
+            validate_certs: no
+            body_format: json
+            headers:
+              Accept: application/json
+              Content-Type: application/json
+            body:
+              assignment_group: "{{ manual_assignment_group }}"
+              work_notes: |
+                Automation Execution Summary
+
+                Incident Number : {{ incident_number }}
+
+                Initial Disk Usage : {{ disk_before.stdout }}%
+
+                Cleanup Performed:
+
+                - Deleted files from /tmp older than {{ cleanup_age_days }} day(s)
+                - Deleted files from /var/tmp older than {{ cleanup_age_days }} day(s)
+                - Deleted old log files
+
+                Files Deleted:
+
+                /tmp      : {{ tmp_files.matched }}
+                /var/tmp  : {{ vartmp_files.matched | default(0) }}
+                /var/log  : {{ log_files.matched | default(0) }}
+
+                Final Disk Usage : {{ disk_after.stdout }}%
+
+                Result :
+
+                Disk utilization remains above {{ disk_threshold }}%.
+
+                Manual intervention required.
+
+                Suggested Validation:
+
+                - Large application files
+                - Backup files
+                - DB files
+                - Core dumps
+                - Application logs
+            status_code: 200
+          when: disk_after.stdout | int >= disk_threshold
+
+      ########################################################################
+      # RESCUE BLOCK
+      ########################################################################
+
+      rescue:
+
+        - name: Assign incident to manual team after automation failure
+          uri:
+            url: "{{ snow_url }}/api/now/table/incident/{{ incident_sys_id }}"
+            method: PATCH
+            user: "{{ snow_username }}"
+            password: "{{ snow_password }}"
+            force_basic_auth: yes
+            validate_certs: no
+            body_format: json
+            headers:
+              Accept: application/json
+              Content-Type: application/json
+            body:
+              assignment_group: "{{ manual_assignment_group }}"
+              work_notes: |
+                Automation Failure
+
+                AWX execution failed unexpectedly.
+
+                Host: {{ inventory_hostname }}
+
+                Manual investigation required.
+            status_code: 200
+          ignore_errors: yes
+
+        - name: Fail playbook
+          fail:
+            msg: "Automation failed. Incident routed to manual queue."
+
+      ########################################################################
+      # ALWAYS
+      ########################################################################
+
+      always:
+
+        - name: Final execution summary
+          debug:
+            msg:
+              - "Incident Number : {{ incident_number | default('N/A') }}"
+              - "Disk Before     : {{ disk_before.stdout | default('N/A') }}%"
+              - "Disk After      : {{ disk_after.stdout | default('N/A') }}%"
