@@ -1,5 +1,9 @@
 ---
-- name: Main Task
-  hosts: host
+- name: AWX Test Playbook
+  hosts: localhost
+  gather_facts: false
+
   tasks:
-    
+    - name: Print test message
+      debug:
+        msg: "Hello from AWX and GitHub!"
