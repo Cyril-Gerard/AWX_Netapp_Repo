@@ -1,39 +1,18 @@
 ---
-# =====================================================
 # ServiceNow Configuration
-# =====================================================
 
-snow_url: "https://yourcompany.service-now.com"
+snow_url: "	https://nowlearning-nlinst04883865-8hmnh-0001.lab.service-now.com/"
+snow_username: "admin"
+snow_password: "	59FcP7EG6G6j"
 
-snow_username: "svc_awx"
-
-snow_password: "Password@123"
-
+# Incident Search
 incident_short_description: "Disk Space Full Alert"
 
-# Storage Team Assignment Group SYS_ID
-manual_assignment_group: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-
-# =====================================================
-# NetApp Configuration
-# =====================================================
-
-netapp_hostname: "192.168.56.101"
-
-netapp_username: "admin"
-
-netapp_password: "NetApp@123"
-
-validate_certs: false
-
-# SVM Name
-svm_name: "svm_lab"
-
-# Volume Name
-volume_name: "vol_test"
-
-# Utilization Threshold
+# Disk Threshold
 disk_threshold: 75
 
-# Snapshot Retention
-snapshot_retention_days: 7
+# File Retention
+cleanup_age_days: 1
+
+# Assignment Group Name
+manual_assignment_group: "Linux Support Team"
