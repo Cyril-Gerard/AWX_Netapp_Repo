@@ -3,9 +3,9 @@
 # Tip: encrypt with `ansible-vault encrypt vars.yml` since it holds a password.
 
 # ServiceNow connection (fill these in)
-snow_url: "https://your-instance.service-now.com"   # no trailing slash
-snow_username: "your_username"
-snow_password: "your_password"
+snow_url: "https://nowlearning-nlinst04883865-8hmnh-0001.lab.service-now.com"   # no trailing slash
+snow_username: "admin"
+snow_password: "59FcP7EG6G6j"
 snow_validate_certs: true
 
 # Incident to look for
