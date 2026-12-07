@@ -89,8 +89,7 @@
 
                 No cleanup was required.
 
-                Result : Auto Resolved
-          status_code: 200
+                Result : Auto Resolved  
           when: disk_before.stdout | int < disk_threshold
 
         - meta: end_play
@@ -212,7 +211,6 @@
                 Disk utilization reduced below {{ disk_threshold }}%.
 
                 Incident resolved automatically.
-          status_code: 200
           when: disk_after.stdout | int < disk_threshold
 
         ################################################################
@@ -261,7 +259,6 @@
                 - Core dumps
                 - Database growth
                 - Large application files
-          status_code: 200
           when: disk_after.stdout | int >= disk_threshold
 
       ####################################################################
