@@ -1,7 +1,7 @@
 --- 
 # TEST HOSTS ONLY: raises disk usage so the remediation playbook has work to do
 - name: Fill disk above 75% for testing
-  hosts: localhost
+  hosts: ubuntu
   become: true
   gather_facts: false
 
