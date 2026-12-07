@@ -1,7 +1,7 @@
 ---
 # ServiceNow Configuration
 
-snow_url: "https://nowlearning-nlinst04883865-8hmnh-0001.lab.service-now.com/"
+snow_url: "https://nowlearning-nlinst04883865-8hmnh-0001.lab.service-now.com"
 snow_username: "admin"
 snow_password: "59FcP7EG6G6j"
 
