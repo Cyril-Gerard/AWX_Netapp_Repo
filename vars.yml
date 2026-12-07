@@ -1,9 +1,9 @@
 ---
 # ServiceNow Configuration
 
-snow_url: "	https://nowlearning-nlinst04883865-8hmnh-0001.lab.service-now.com/"
+snow_url: "https://nowlearning-nlinst04883865-8hmnh-0001.lab.service-now.com/"
 snow_username: "admin"
-snow_password: "	59FcP7EG6G6j"
+snow_password: "59FcP7EG6G6j"
 
 # Incident Search
 incident_short_description: "Disk Space Full Alert"
@@ -15,4 +15,4 @@ disk_threshold: 75
 cleanup_age_days: 1
 
 # Assignment Group Name
-manual_assignment_group: "Linux Support Team"
+manual_assignment_group: "Manual Team"
