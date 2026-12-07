@@ -1,100 +1,205 @@
 ---
-- name: Fetch Disk Space incidents from ServiceNow
+# disk_space_alert_incident.yml
+# Flow:
+#   1. Get the latest open "Disk Space Full Alert" incident
+#   2. Check disk usage
+#        <= threshold -> close incident
+#        >  threshold -> delete temp, old (> 1 day) and log files, check again
+#                          <= threshold -> resolve incident
+#                          >  threshold -> On Hold (Awaiting Problem) + assign to manual team
+#   3. On any error, add the error as a worknote and fail the job
+# Run: ansible-playbook disk_space_alert_incident.yml
+
+- name: Disk Space Full Alert automation
   hosts: localhost
   connection: local
   gather_facts: false
   vars_files:
-    - vars/main.yml
+    - vars.yml
+
+  module_defaults:
+    ansible.builtin.uri:
+      url_username: "{{ snow_username }}"
+      url_password: "{{ snow_password }}"
+      force_basic_auth: true
+      validate_certs: "{{ snow_validate_certs }}"
+      return_content: true
+      headers:
+        Accept: application/json
 
   tasks:
-    - name: Validate required variables
-      ansible.builtin.assert:
-        that:
-          - snow_instance | length > 0
-          - snow_username | length > 0
-          - snow_password | length > 0
-          - manual_assignment_group | length > 0
-        fail_msg: "ServiceNow connection details or assignment group name are missing."
+    - name: Handle incident
+      block:
 
-    - name: Look up the manual assignment group by name
-      ansible.builtin.uri:
-        url: "{{ snow_instance }}/api/now/table/sys_user_group?sysparm_query={{ ('name=' ~ manual_assignment_group ~ '^active=true') | urlencode }}&sysparm_fields=sys_id,name"
-        user: "{{ snow_username }}"
-        password: "{{ snow_password }}"
-        force_basic_auth: true
-        validate_certs: "{{ snow_validate_certs }}"
-        return_content: true
-      register: group_lookup
-      retries: 3
-      delay: 5
-      until: group_lookup is succeeded
-      no_log: true
+        # ---------- 1. Get the incident ----------
+        - name: Get latest open incident
+          ansible.builtin.uri:
+            url: >-
+              {{ snow_url }}/api/now/table/incident?sysparm_limit=1&sysparm_fields=sys_id,number&sysparm_query={{
+              ('active=true^short_description=' ~ incident_short_description ~ '^stateNOT IN6,7,8^ORDERBYDESCsys_created_on') | urlencode }}
+            method: GET
+            status_code: 200
+          register: incident_response
 
-    - name: Stop if the group does not exist or is ambiguous
-      ansible.builtin.assert:
-        that: group_lookup.json.result | length == 1
-        fail_msg: "Expected one active group named '{{ manual_assignment_group }}', found {{ group_lookup.json.result | length }}."
+        - name: Stop if there is no matching incident
+          ansible.builtin.meta: end_play
+          when: incident_response.json.result | length == 0
 
-    - name: Fetch recent open incidents
-      ansible.builtin.uri:
-        url: "{{ snow_instance }}/api/now/table/incident?sysparm_query={{ incident_query | urlencode }}&sysparm_limit={{ incident_limit }}&sysparm_display_value=true&sysparm_exclude_reference_link=true&sysparm_fields=sys_id,number,short_description,description,cmdb_ci"
-        user: "{{ snow_username }}"
-        password: "{{ snow_password }}"
-        force_basic_auth: true
-        validate_certs: "{{ snow_validate_certs }}"
-        return_content: true
-      vars:
-        incident_query: "short_descriptionLIKE{{ incident_short_description }}^stateIN{{ incident_open_states }}^sys_created_on>=javascript:gs.daysAgoStart({{ incident_lookback_days }})^ORDERBYDESCsys_created_on"
-      register: incident_lookup
-      retries: 3
-      delay: 5
-      until: incident_lookup is succeeded
-      no_log: true
+        - name: Save incident details
+          ansible.builtin.set_fact:
+            incident: "{{ incident_response.json.result[0] }}"
 
-    - name: Report number of incidents
-      ansible.builtin.debug:
-        msg: "Found {{ incident_lookup.json.result | length }} matching incident(s)."
+        # ---------- 2. Check disk usage ----------
+        - name: Get disk usage
+          ansible.builtin.command: "df -P {{ target_mount }}"
+          register: df_before
+          changed_when: false
 
-    - name: Initialise host map
-      ansible.builtin.set_fact:
-        manual_group_id: "{{ group_lookup.json.result[0].sys_id }}"
-        host_map: {}
-        unmapped: []
+        - name: Save usage before cleanup
+          ansible.builtin.set_fact:
+            usage_before: "{{ df_before.stdout_lines[-1].split()[4] | replace('%', '') | int }}"
+            usage_after: "{{ df_before.stdout_lines[-1].split()[4] | replace('%', '') | int }}"
+            files_deleted: 0
+            mb_freed: 0
+            deleted_sample: []
+            outcome: closed
 
-    - name: Map each incident to an inventory host
-      ansible.builtin.include_tasks: tasks/map_incident.yml
-      loop: "{{ incident_lookup.json.result }}"
-      loop_control:
-        loop_var: incident
-        label: "{{ incident.number }}"
+        # ---------- 3. Cleanup (only if usage is above threshold) ----------
+        - name: Cleanup files
+          when: usage_before | int > disk_threshold_percent | int
+          become: "{{ use_become }}"
+          block:
+            - name: Find temporary files older than the age limit
+              ansible.builtin.find:
+                paths: "{{ temp_dirs }}"
+                age: "{{ cleanup_age_days }}d"
+                file_type: file
+                recurse: true
+                hidden: true
+              register: temp_files
 
-    - name: Build the dynamic target group
-      ansible.builtin.add_host:
-        name: "{{ item.key }}"
-        groups: disk_targets
-        snow_incidents: "{{ item.value }}"
-        manual_group_id: "{{ manual_group_id }}"
-      loop: "{{ host_map | dict2items }}"
+            - name: Find old log files
+              ansible.builtin.find:
+                paths: "{{ log_dirs }}"
+                patterns: "{{ log_patterns }}"
+                age: "{{ cleanup_age_days }}d"
+                file_type: file
+                recurse: true
+              register: log_files
 
-    - name: Send unmapped incidents to the manual team
-      ansible.builtin.include_tasks: tasks/assign_manual.yml
-      loop: "{{ unmapped }}"
-      loop_control:
-        loop_var: incident
-        label: "{{ incident.number }}"
-      vars:
-        failure_reason: "Could not match the incident CI/server name to exactly one inventory host."
+            - name: Combine file lists
+              ansible.builtin.set_fact:
+                files_to_delete: "{{ (temp_files.files + log_files.files) | unique(attribute='path') }}"
 
-- name: Check disk usage and remediate
-  hosts: disk_targets
-  gather_facts: false
-  vars_files:
-    - vars/main.yml
+            - name: Delete files
+              ansible.builtin.file:
+                path: "{{ item.path }}"
+                state: absent
+              loop: "{{ files_to_delete }}"
+              loop_control:
+                label: "{{ item.path }}"
+              when: not cleanup_dry_run | bool
 
-  tasks:
-    - name: Process each incident for this host
-      ansible.builtin.include_tasks: tasks/process_incident.yml
-      loop: "{{ snow_incidents }}"
-      loop_control:
-        loop_var: incident
-        label: "{{ incident.number }}"
+            - name: Check disk usage again
+              ansible.builtin.command: "df -P {{ target_mount }}"
+              register: df_after
+              changed_when: false
+
+            - name: Save cleanup results
+              ansible.builtin.set_fact:
+                usage_after: "{{ df_after.stdout_lines[-1].split()[4] | replace('%', '') | int }}"
+                files_deleted: "{{ 0 if cleanup_dry_run | bool else files_to_delete | length }}"
+                mb_freed: "{{ ((files_to_delete | sum(attribute='size')) / 1048576) | round(2) }}"
+                deleted_sample: "{{ (files_to_delete | map(attribute='path') | list)[:sample_file_limit | int] }}"
+
+            - name: Set outcome
+              ansible.builtin.set_fact:
+                outcome: "{{ 'escalated' if usage_after | int > disk_threshold_percent | int else 'resolved' }}"
+
+        # ---------- 4. Build worknotes ----------
+        - name: Build worknotes
+          ansible.builtin.set_fact:
+            result_text: >-
+              {{ {'closed': 'Usage is within the threshold. No cleanup needed. Incident closed.',
+                  'resolved': 'Cleanup brought usage within the threshold. Incident resolved.',
+                  'escalated': 'Usage is still above the threshold after cleanup. Assigned to ' ~ manual_team_group_name ~ ' (On Hold - Awaiting Problem).'}[outcome] }}
+            worknote: |-
+              [Ansible Automation] {{ incident.number }}
+              Mount point          : {{ target_mount }}
+              Threshold            : {{ disk_threshold_percent }}%
+              Usage before cleanup : {{ usage_before }}%
+              Usage after cleanup  : {{ usage_after }}%
+              Files deleted        : {{ files_deleted }}{{ ' (dry run, nothing deleted)' if cleanup_dry_run | bool else '' }}
+              Space reclaimed      : {{ mb_freed }} MB
+              Result               : {{ outcome | upper }}
+              Sample of deleted files:
+              {{ deleted_sample | join('\n') }}
+
+        # ---------- 5. Update the incident ----------
+        - name: Close incident
+          ansible.builtin.uri:
+            url: "{{ snow_url }}/api/now/table/incident/{{ incident.sys_id }}"
+            method: PATCH
+            body_format: json
+            body:
+              state: "{{ state_closed | string }}"
+              close_code: "{{ close_code }}"
+              close_notes: "Disk usage {{ usage_before }}% is within the {{ disk_threshold_percent }}% threshold. No action required."
+              work_notes: "{{ worknote }}"
+            status_code: 200
+          when: outcome == 'closed'
+
+        - name: Resolve incident
+          ansible.builtin.uri:
+            url: "{{ snow_url }}/api/now/table/incident/{{ incident.sys_id }}"
+            method: PATCH
+            body_format: json
+            body:
+              state: "{{ state_resolved | string }}"
+              close_code: "{{ close_code }}"
+              close_notes: "Disk cleanup done. Usage reduced from {{ usage_before }}% to {{ usage_after }}%."
+              work_notes: "{{ worknote }}"
+            status_code: 200
+          when: outcome == 'resolved'
+
+        - name: Get manual team sys_id
+          ansible.builtin.uri:
+            url: >-
+              {{ snow_url }}/api/now/table/sys_user_group?sysparm_limit=1&sysparm_fields=sys_id&sysparm_query={{
+              ('name=' ~ manual_team_group_name) | urlencode }}
+            method: GET
+            status_code: 200
+          register: group_response
+          when: outcome == 'escalated'
+
+        - name: Put incident on hold and assign to manual team
+          ansible.builtin.uri:
+            url: "{{ snow_url }}/api/now/table/incident/{{ incident.sys_id }}"
+            method: PATCH
+            body_format: json
+            body:
+              state: "{{ state_on_hold | string }}"
+              hold_reason: "{{ hold_reason_awaiting_problem | string }}"
+              assignment_group: "{{ group_response.json.result[0].sys_id }}"
+              work_notes: "{{ worknote }}"
+            status_code: 200
+          when: outcome == 'escalated'
+
+        - name: Show result
+          ansible.builtin.debug:
+            msg: "{{ incident.number }}: {{ result_text }}"
+
+      rescue:
+        - name: Add error worknote to the incident
+          ansible.builtin.uri:
+            url: "{{ snow_url }}/api/now/table/incident/{{ incident.sys_id }}"
+            method: PATCH
+            body_format: json
+            body:
+              work_notes: "[Ansible Automation] Automation failed. Error: {{ ansible_failed_result.msg | default('unknown error') }} (task: {{ ansible_failed_task.name }})"
+            status_code: 200
+          when: incident is defined
+
+        - name: Fail the job
+          ansible.builtin.fail:
+            msg: "{{ ansible_failed_result.msg | default('unknown error') }}"
