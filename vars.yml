@@ -1,18 +1,40 @@
 ---
-# ServiceNow Configuration
+# vars.yml - variables for disk_space_alert_incident.yml
+# Tip: encrypt with `ansible-vault encrypt vars.yml` since it holds a password.
 
-snow_url: "https://nowlearning-nlinst04883865-8hmnh-0001.lab.service-now.com"
-snow_username: "admin"
-snow_password: "59FcP7EG6G6j"
+# ServiceNow connection (fill these in)
+snow_url: "https://your-instance.service-now.com"   # no trailing slash
+snow_username: "your_username"
+snow_password: "your_password"
+snow_validate_certs: true
 
-# Incident Search
-incident_short_description: "Disk%20Space%20Full%20Alert"
+# Incident to look for
+incident_short_description: "Disk Space Full Alert"
 
-# Disk Threshold
-disk_threshold: 75
+# Disk check
+target_mount: "/"            # filesystem to check
+disk_threshold_percent: 75
 
-# File Retention
+# Cleanup
+use_become: true             # sudo for scanning/deleting files
 cleanup_age_days: 1
+cleanup_dry_run: false       # true = scan only, nothing is deleted
+temp_dirs:
+  - /tmp
+  - /var/tmp
+log_dirs:
+  - /var/log
+log_patterns:
+  - "*.log"
+  - "*.log.*"
+  - "*.gz"
+  - "*.old"
+sample_file_limit: 20        # deleted file paths listed in worknotes
 
-# Assignment Group Name
-manual_assignment_group: "Manual Team"
+# ServiceNow values (verify against your instance)
+manual_team_group_name: "Manual Team"
+state_on_hold: 3
+state_resolved: 6
+state_closed: 7              # use 6 if your instance requires Resolved before Closed
+hold_reason_awaiting_problem: 4
+close_code: "Solution Provided"
