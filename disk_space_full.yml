@@ -22,13 +22,7 @@
 
         - name: Get latest open incident
           uri:
-            url: >-
-              {{ snow_url }}/api/now/table/incident
-              ?sysparm_query=short_description={{ incident_short_description }}
-              ^stateNOT IN6,7
-              &sysparm_limit=1
-              &sysparm_order_byDESC=sys_created_on
-              &sysparm_fields=sys_id,number,short_description,state
+            url: {{ snow_url }}/api/now/table/incident?sysparm_query=short_description={{ incident_short_description }}^stateNOT IN6,7&sysparm_limit=1&sysparm_order_byDESC=sys_created_on&sysparm_fields=sys_id,number,short_description,state
             method: GET
             user: "{{ snow_username }}"
             password: "{{ snow_password }}"
