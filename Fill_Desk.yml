@@ -1,0 +1,61 @@
+--- 
+# TEST HOSTS ONLY: raises disk usage so the remediation playbook has work to do
+- name: Fill disk above 75% for testing
+  hosts: localhost
+  become: true
+  gather_facts: false
+
+  vars:
+    mount_point: /
+    target_percent: 80          # keep above 75
+    fill_dir: /var/tmp          # a folder the remediation playbook cleans
+    fill_file: "{{ fill_dir }}/disk_test_fill.log"
+
+  tasks:
+    - name: Check the target value is safe
+      ansible.builtin.assert:
+        that:
+          - target_percent | int > 75
+          - target_percent | int <= 90
+        fail_msg: "target_percent must be between 76 and 90."
+
+    - name: Get current disk size and usage (KB)
+      ansible.builtin.command: df -Pk {{ mount_point }}
+      register: df_before
+      changed_when: false
+
+    - name: Calculate how much space to fill
+      ansible.builtin.set_fact:
+        fill_kb: >-
+          {{ ((used + free) * (target_percent | int) / 100 - used) | int }}
+      vars:
+        used: "{{ df_before.stdout_lines[-1].split()[2] | int }}"
+        free: "{{ df_before.stdout_lines[-1].split()[3] | int }}"
+
+    - name: Create the test file
+      when: fill_kb | int > 0
+      block:
+        - name: Allocate the space
+          ansible.builtin.command: fallocate -l {{ fill_kb }}KiB {{ fill_file }}
+
+        - name: Make the file look 3 days old
+          ansible.builtin.command: touch -d "3 days ago" {{ fill_file }}
+
+      rescue:
+        - name: Remove the partial file
+          ansible.builtin.file:
+            path: "{{ fill_file }}"
+            state: absent
+
+        - name: Report the failure
+          ansible.builtin.fail:
+            msg: "Could not create the test file: {{ ansible_failed_result.stderr | default(ansible_failed_result.msg) }}"
+
+    - name: Check disk usage again
+      ansible.builtin.command: df -h {{ mount_point }}
+      register: df_after
+      changed_when: false
+
+    - name: Show result
+      ansible.builtin.debug:
+        var: df_after.stdout_lines
