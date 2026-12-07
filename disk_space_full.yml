@@ -1,306 +1,100 @@
 ---
-- name: Disk Space Alert Automation
+- name: Fetch Disk Space incidents from ServiceNow
   hosts: localhost
-  become: yes
-  gather_facts: no
-
+  connection: local
+  gather_facts: false
   vars_files:
-    - vars.yml
+    - vars/main.yml
 
   tasks:
+    - name: Validate required variables
+      ansible.builtin.assert:
+        that:
+          - snow_instance | length > 0
+          - snow_username | length > 0
+          - snow_password | length > 0
+          - manual_assignment_group | length > 0
+        fail_msg: "ServiceNow connection details or assignment group name are missing."
 
-    ####################################################################
-    # MAIN BLOCK
-    ####################################################################
+    - name: Look up the manual assignment group by name
+      ansible.builtin.uri:
+        url: "{{ snow_instance }}/api/now/table/sys_user_group?sysparm_query={{ ('name=' ~ manual_assignment_group ~ '^active=true') | urlencode }}&sysparm_fields=sys_id,name"
+        user: "{{ snow_username }}"
+        password: "{{ snow_password }}"
+        force_basic_auth: true
+        validate_certs: "{{ snow_validate_certs }}"
+        return_content: true
+      register: group_lookup
+      retries: 3
+      delay: 5
+      until: group_lookup is succeeded
+      no_log: true
 
-    - name: Main Automation
-      block:
+    - name: Stop if the group does not exist or is ambiguous
+      ansible.builtin.assert:
+        that: group_lookup.json.result | length == 1
+        fail_msg: "Expected one active group named '{{ manual_assignment_group }}', found {{ group_lookup.json.result | length }}."
 
-        ################################################################
-        # FETCH LATEST OPEN INCIDENT
-        ################################################################
+    - name: Fetch recent open incidents
+      ansible.builtin.uri:
+        url: "{{ snow_instance }}/api/now/table/incident?sysparm_query={{ incident_query | urlencode }}&sysparm_limit={{ incident_limit }}&sysparm_display_value=true&sysparm_exclude_reference_link=true&sysparm_fields=sys_id,number,short_description,description,cmdb_ci"
+        user: "{{ snow_username }}"
+        password: "{{ snow_password }}"
+        force_basic_auth: true
+        validate_certs: "{{ snow_validate_certs }}"
+        return_content: true
+      vars:
+        incident_query: "short_descriptionLIKE{{ incident_short_description }}^stateIN{{ incident_open_states }}^sys_created_on>=javascript:gs.daysAgoStart({{ incident_lookback_days }})^ORDERBYDESCsys_created_on"
+      register: incident_lookup
+      retries: 3
+      delay: 5
+      until: incident_lookup is succeeded
+      no_log: true
 
-        - name: Get latest open incident
-          uri:
-            url: "{{ snow_url }}/api/now/table/incident?sysparm_query=short_description={{ incident_short_description }}^stateNOT IN6,7&sysparm_limit=1&sysparm_order_byDESC=sys_created_on&sysparm_fields=sys_id,number,short_description,state"
-            method: GET
-            user: "{{ snow_username }}"
-            password: "{{ snow_password }}"
-            force_basic_auth: yes
-            validate_certs: false
-            headers:
-              Accept: application/json
-          register: incident_result
+    - name: Report number of incidents
+      ansible.builtin.debug:
+        msg: "Found {{ incident_lookup.json.result | length }} matching incident(s)."
 
-        - name: Fail if no matching incident found
-          fail:
-            msg: "No open Disk Space Full Alert incident found."
-          when: incident_result.json.result | length == 0
+    - name: Initialise host map
+      ansible.builtin.set_fact:
+        manual_group_id: "{{ group_lookup.json.result[0].sys_id }}"
+        host_map: {}
+        unmapped: []
 
-        - name: Set incident variables
-          set_fact:
-            incident_sys_id: "{{ incident_result.json.result[0].sys_id }}"
-            incident_number: "{{ incident_result.json.result[0].number }}"
+    - name: Map each incident to an inventory host
+      ansible.builtin.include_tasks: tasks/map_incident.yml
+      loop: "{{ incident_lookup.json.result }}"
+      loop_control:
+        loop_var: incident
+        label: "{{ incident.number }}"
 
-        ################################################################
-        # CHECK CURRENT DISK USAGE
-        ################################################################
+    - name: Build the dynamic target group
+      ansible.builtin.add_host:
+        name: "{{ item.key }}"
+        groups: disk_targets
+        snow_incidents: "{{ item.value }}"
+        manual_group_id: "{{ manual_group_id }}"
+      loop: "{{ host_map | dict2items }}"
 
-        - name: Get current disk utilization
-          shell: |
-            df -P / | awk 'NR==2 {gsub("%","",$5); print $5}'
-          register: disk_before
-          changed_when: false
+    - name: Send unmapped incidents to the manual team
+      ansible.builtin.include_tasks: tasks/assign_manual.yml
+      loop: "{{ unmapped }}"
+      loop_control:
+        loop_var: incident
+        label: "{{ incident.number }}"
+      vars:
+        failure_reason: "Could not match the incident CI/server name to exactly one inventory host."
 
-        - name: Show current disk utilization
-          debug:
-            msg: "Current Disk Usage = {{ disk_before.stdout }}%"
+- name: Check disk usage and remediate
+  hosts: disk_targets
+  gather_facts: false
+  vars_files:
+    - vars/main.yml
 
-        ################################################################
-        # DISK BELOW THRESHOLD
-        ################################################################
-
-        - name: Resolve incident if disk usage already below threshold
-          uri:
-            url: "{{ snow_url }}/api/now/table/incident/{{ incident_sys_id }}"
-            method: PATCH
-            user: "{{ snow_username }}"
-            password: "{{ snow_password }}"
-            force_basic_auth: yes
-            validate_certs: false
-            headers:
-              Accept: application/json
-              Content-Type: application/json
-            body_format: json
-            body:
-              state: "6"
-              close_code: "Solution Provided"
-              close_notes: |
-                Automation Execution Summary
-
-                Incident Number : {{ incident_number }}
-
-                Current Disk Usage : {{ disk_before.stdout }}%
-                Threshold          : {{ disk_threshold }}%
-
-                Validation completed.
-
-                Disk utilization is below threshold.
-
-                No cleanup was required.
-
-                Result : Auto Resolved  
-          when: disk_before.stdout | int < disk_threshold
-
-        - meta: end_play
-          when: disk_before.stdout | int < disk_threshold
-
-        ################################################################
-        # FIND FILES
-        ################################################################
-
-        - name: Find temporary files in /tmp
-          find:
-            paths:
-              - /tmp
-            recurse: yes
-            age: "{{ cleanup_age_days }}d"
-            file_type: file
-          register: tmp_files
-
-        - name: Find temp files in /var/tmp
-          find:
-            paths:
-              - /var/tmp
-            recurse: yes
-            age: "{{ cleanup_age_days }}d"
-            file_type: file
-          register: vartmp_files
-          failed_when: false
-
-        - name: Find old log files
-          find:
-            paths:
-              - /var/log
-            recurse: yes
-            age: "{{ cleanup_age_days }}d"
-            file_type: file
-          register: log_files
-          failed_when: false
-
-        ################################################################
-        # DELETE FILES
-        ################################################################
-
-        - name: Delete files from /tmp
-          file:
-            path: "{{ item.path }}"
-            state: absent
-          loop: "{{ tmp_files.files }}"
-          ignore_errors: yes
-
-        - name: Delete files from /var/tmp
-          file:
-            path: "{{ item.path }}"
-            state: absent
-          loop: "{{ vartmp_files.files }}"
-          ignore_errors: yes
-
-        - name: Delete log files
-          file:
-            path: "{{ item.path }}"
-            state: absent
-          loop: "{{ log_files.files }}"
-          ignore_errors: yes
-
-        ################################################################
-        # RECHECK DISK USAGE
-        ################################################################
-
-        - name: Get disk utilization after cleanup
-          shell: |
-            df -P / | awk 'NR==2 {gsub("%","",$5); print $5}'
-          register: disk_after
-          changed_when: false
-
-        - name: Display final utilization
-          debug:
-            msg: "Disk Usage After Cleanup = {{ disk_after.stdout }}%"
-
-        ################################################################
-        # SUCCESS PATH
-        ################################################################
-
-        - name: Resolve incident after successful cleanup
-          uri:
-            url: "{{ snow_url }}/api/now/table/incident/{{ incident_sys_id }}"
-            method: PATCH
-            user: "{{ snow_username }}"
-            password: "{{ snow_password }}"
-            force_basic_auth: yes
-            validate_certs: false
-            headers:
-              Accept: application/json
-              Content-Type: application/json
-            body_format: json
-            body:
-              state: "6"
-              close_code: "Solution Provided"
-              close_notes: |
-                Automation Execution Summary
-
-                Incident Number : {{ incident_number }}
-
-                Initial Usage : {{ disk_before.stdout }}%
-                Final Usage   : {{ disk_after.stdout }}%
-
-                Cleanup Performed
-
-                - Temporary files deleted from /tmp
-                - Temporary files deleted from /var/tmp
-                - Log files cleaned
-
-                Files Identified
-
-                /tmp     : {{ tmp_files.matched }}
-                /var/tmp : {{ vartmp_files.matched | default(0) }}
-                /var/log : {{ log_files.matched | default(0) }}
-
-                Result
-
-                Disk utilization reduced below {{ disk_threshold }}%.
-
-                Incident resolved automatically.
-          when: disk_after.stdout | int < disk_threshold
-
-        ################################################################
-        # ASSIGN TO MANUAL TEAM
-        ################################################################
-
-        - name: Assign ticket to manual support team
-          uri:
-            url: "{{ snow_url }}/api/now/table/incident/{{ incident_sys_id }}"
-            method: PATCH
-            user: "{{ snow_username }}"
-            password: "{{ snow_password }}"
-            force_basic_auth: yes
-            validate_certs: false
-            headers:
-              Accept: application/json
-              Content-Type: application/json
-            body_format: json
-            body:
-              state: "3"
-              hold_reason: "Awaiting Problem"
-              assignment_group:
-                name: "{{ manual_assignment_group }}"
-              work_notes: |
-                Automation Execution Summary
-
-                Incident Number : {{ incident_number }}
-
-                Initial Usage : {{ disk_before.stdout }}%
-                Final Usage   : {{ disk_after.stdout }}%
-
-                Cleanup Activities
-
-                - Temporary files cleaned
-                - Old files cleaned
-                - Log files cleaned
-
-                Disk utilization remains above {{ disk_threshold }}%.
-
-                Manual investigation required.
-
-                Suggested checks:
-
-                - Application logs
-                - Backup files
-                - Core dumps
-                - Database growth
-                - Large application files
-          when: disk_after.stdout | int >= disk_threshold
-
-      ####################################################################
-      # RESCUE
-      ####################################################################
-
-      rescue:
-
-        - name: Update incident when automation fails
-          uri:
-            url: "{{ snow_url }}/api/now/table/incident/{{ incident_sys_id }}"
-            method: PATCH
-            user: "{{ snow_username }}"
-            password: "{{ snow_password }}"
-            force_basic_auth: yes
-            validate_certs: false
-            headers:
-              Accept: application/json
-              Content-Type: application/json
-            body_format: json
-            body:
-              state: "3"
-              hold_reason: "Awaiting Problem"
-              work_notes: |
-                Automation execution failed unexpectedly.
-
-                Host: {{ inventory_hostname }}
-
-                Please investigate manually.
-          ignore_errors: yes
-
-        - fail:
-            msg: "Automation failed."
-
-      ####################################################################
-      # ALWAYS
-      ####################################################################
-
-      always:
-
-        - debug:
-            msg:
-              - "Incident Number: {{ incident_number | default('N/A') }}"
-              - "Initial Usage : {{ disk_before.stdout | default('N/A') }}%"
-              - "Final Usage   : {{ disk_after.stdout | default('N/A') }}%"
+  tasks:
+    - name: Process each incident for this host
+      ansible.builtin.include_tasks: tasks/process_incident.yml
+      loop: "{{ snow_incidents }}"
+      loop_control:
+        loop_var: incident
+        label: "{{ incident.number }}"
