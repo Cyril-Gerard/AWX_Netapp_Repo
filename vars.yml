@@ -6,7 +6,7 @@ snow_username: "admin"
 snow_password: "59FcP7EG6G6j"
 
 # Incident Search
-incident_short_description: "Disk Space Full Alert"
+incident_short_description: "Disk%20Space%20Full%20Alert"
 
 # Disk Threshold
 disk_threshold: 75
