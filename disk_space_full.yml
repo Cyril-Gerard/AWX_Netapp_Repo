@@ -1,11 +1,11 @@
 ---
 - name: Disk Space Alert Automation
-  hosts: all
+  hosts: localhost
   become: yes
   gather_facts: no
 
   vars_files:
-    - vars/main.yml
+    - vars.yml
 
   tasks:
 
@@ -80,7 +80,7 @@
             body_format: json
             body:
               state: "6"
-              close_code: "Solved (Permanently)"
+              close_code: "Solution Provided"
               close_notes: |
                 Automation Execution Summary
 
@@ -192,7 +192,7 @@
             body_format: json
             body:
               state: "6"
-              close_code: "Solved (Permanently)"
+              close_code: "Solution Provided"
               close_notes: |
                 Automation Execution Summary
 
@@ -238,6 +238,8 @@
               Content-Type: application/json
             body_format: json
             body:
+              state: "3"
+              hold_reason: "Awaiting Problem"
               assignment_group:
                 name: "{{ manual_assignment_group }}"
               work_notes: |
@@ -287,6 +289,8 @@
               Content-Type: application/json
             body_format: json
             body:
+              state: "3"
+              hold_reason: "Awaiting Problem"
               work_notes: |
                 Automation execution failed unexpectedly.
 
